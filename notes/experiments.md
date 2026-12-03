@@ -45,8 +45,16 @@
 5. mAP50 (0,26) jest wyraźnie wyższe niż mAP50-95 (0,15): model częściej trafia z grubsza, niż dokładnie.
 6. Baseline nie może wykryć `rider` i `traffic sign` (brak odpowiedników w COCO), więc po fine-tuningu porównuj wyniki tylko na tych samych 8 klasach.
 
+**Wariant `rider` → `person` w GT** (ten sam model i próbka):
+
+| Wariant GT | mAP50-95 | mAP50 | AP person |
+|---|---|---|---|
+| `rider` odrzucony | 0,1485 | 0,2605 | 0,1906 |
+| `rider` → `person` | 0,1492 | 0,2627 | 0,1955 |
+
+Wniosek: różnica jest minimalna (+0,005 dla `person`), więc konwencja etykietowania `rider` nie tłumaczy niskiego AP. Główne przyczyny to rozmiar obiektów, zasłonięcia i warunki (noc, deszcz).
+
 **Do zrobienia:**
 - Policzyć liczbę obiektów `motor` / `bike` w próbce (czy niski AP to efekt małej próbki).
-- Wariant `rider` → `person` w GT i porównanie AP dla `person`.
 - Opcjonalnie `imgsz=1280` (wpływ rozdzielczości na światła i małe obiekty).
 - Policzyć na całym val (2 001 obrazów).

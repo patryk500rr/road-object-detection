@@ -26,7 +26,7 @@ Czasy podane przy etapach to orientacyjne godziny pracy, nie doby.
 4. **Dziennik eksperymentów od pierwszego dnia** (szablon na końcu). Każdy trening = jeden wpis: hipoteza, zmiana, wynik, wniosek.
 5. **Najpierw mały i szybki, potem duży.** Każdy pipeline sprawdź najpierw na 8–64 obrazkach. Trening na pełnym zbiorze to ostatni krok, nie pierwszy.
 6. **Najpierw pipeline, potem model.** W detekcji większość błędów siedzi w danych (zła konwersja boxów, pomylone klasy), nie w modelu. Zawsze wizualizuj dane *po* konwersji, zanim zaczniesz trening.
-7. **Nie dotykaj zbioru testowego** do samego końca. Do decyzji używaj zbioru dev.
+7. **Nie dotykaj zbioru testowego** do samego końca. Do decyzji używaj zbioru walidacyjnego (`val`).
 8. **Commity często i małe.** Git to Twoja siatka bezpieczeństwa i historia nauki. Wiadomości w stylu „stage 3: konwersja BDD→YOLO działa".
 9. **Odtwarzalność.** Ustaw seed, zapisuj konfigurację (hiperparametry, wersja datasetu, commit) razem z wynikiem.
 10. **Notuj, czego nie rozumiesz.** Plik `notes/questions.md` — wracaj do niego po każdym etapie.
@@ -43,9 +43,10 @@ road-object-detection/
 │   ├── raw/               # pobrane zipy / rozpakowane oryginały BDD100K
 │   └── yolo/              # dane po konwersji (images/, labels/, data.yaml)
 ├── src/
-│   ├── detection/         # Część I: konwersja, metryki, ewaluacja, inferencja
+│   ├── detection/         # Część I: metryki, ewaluacja, trening (eval_utils.py, train.py)
 │   └── segmentation/      # Część II: dataset, model U-Net, trening
-├── notebooks/             # eksploracja i wizualizacje
+├── notebooks/             # eksploracja, numerowane wg etapów (00_..., 01_..., 02_...)
+├── weights/               # wagi modeli — NIE w gicie
 ├── notes/
 │   ├── experiments.md     # dziennik eksperymentów
 │   └── questions.md       # pytania „do doczytania"
@@ -93,7 +94,7 @@ Pliki, które właśnie pobierasz, przenieś do `data/raw/` **po** zakończeniu 
 2. Zainstaluj zależności: `torch`, `torchvision`, `ultralytics`, `opencv-python`, `matplotlib`, `numpy`, `pandas`, `tqdm`, `jupyter`, `torchmetrics`, `tensorboard`. Zamroź wersje do `requirements.txt`.
 3. Sprawdź, czy PyTorch widzi akcelerator Apple: `torch.backends.mps.is_available()`. Zrób prosty benchmark mnożenia dużych macierzy na `cpu` vs `mps`, żeby zobaczyć różnicę.
 4. Załóż strukturę katalogów z sekcji 2 i pierwszy commit.
-5. Załóż konto na Google Colab / Kaggle i sprawdź, jak wygląda tam GPU (`nvidia-smi`) — tam pójdą cięższe treningi.
+5. Przygotuj maszynę do cięższych treningów: własny PC z RTX 3090 (Linux, dostęp przez SSH) albo Colab/Kaggle — sprawdź GPU przez `nvidia-smi`.
 
 **Pytania kontrolne**
 - Czym różni się `device="cpu"`, `"mps"` i `"cuda"`? Co się dzieje, gdy tensor i model są na różnych urządzeniach?
@@ -168,8 +169,8 @@ Pliki, które właśnie pobierasz, przenieś do `data/raw/` **po** zakończeniu 
    - policz rozkład rozmiarów boxów (małe/średnie/duże) i liczbę obiektów na obraz,
    - rozkład atrybutów obrazu: pora dnia, pogoda, scena,
    - narysuj kilkanaście losowych obrazów z boxami.
-3. **Konwersja do formatu YOLO:** jeden plik `.txt` na obraz, linia = `class cx cy w h` (znormalizowane do 0–1), struktura `images/{train,dev}` + `labels/{train,dev}`, plik `data.yaml` z listą klas. Zdecyduj, które klasy zostają, czy łączysz je (np. `rider` + `pedestrian`?) i *uzasadnij decyzję* w notatkach.
-4. **Podział danych:** oficjalne etykiety testowe BDD nie są publiczne, więc: oficjalny zbiór `val` = Twój **końcowy test** (nie dotykaj do etapu 7), a `dev` wydziel z `train`. Do nauki wystarczy podzbiór 10–20 tys. obrazów treningowych — wylosuj go z ustalonym seedem, zachowując podobny rozkład pora-dnia/pogoda.
+3. **Konwersja do formatu YOLO:** jeden plik `.txt` na obraz, linia = `class cx cy w h` (znormalizowane do 0–1), struktura `images/{train,val,test}` + `labels/{train,val,test}`, plik `data.yaml` z listą klas. Zdecyduj, które klasy zostają, czy łączysz je (np. `rider` + `person`?) i *uzasadnij decyzję* w notatkach.
+4. **Podział danych:** w paczce detekcyjnej `100k` etykiety są dostępne dla wszystkich trzech podziałów (train 70k / val 10k / test 20k), więc używaj oficjalnego podziału: `val` do decyzji, `test` **dopiero na końcu** (nie dotykaj do etapu 7). Do nauki wystarczy podzbiór 10–20 tys. obrazów treningowych — wylosuj go z ustalonym seedem, zachowując podobny rozkład pora-dnia/pogoda.
 5. **Weryfikacja po konwersji:** napisz funkcję, która wczytuje obraz *i plik `.txt`* z powrotem i rysuje boxy. Obejrzyj minimum 30 losowych próbek. Policz, ile obrazów nie ma etykiet i ile boxów odrzuciłeś (np. zerowej szerokości).
 
 **Pytania kontrolne**
@@ -191,7 +192,7 @@ Pliki, które właśnie pobierasz, przenieś do `data/raw/` **po** zakończeniu 
 **Co zrobić**
 1. Pobierz wagi pretrenowane na COCO (najmniejszy wariant najnowszej wersji YOLO dostępnej w Ultralytics — sprawdź w dokumentacji).
 2. Uruchom inferencję na kilkudziesięciu obrazach BDD. Klasy COCO (`person`, `car`, `traffic light`…) częściowo pokrywają się z Twoimi — zrób **mapowanie klas COCO → BDD** na papierze.
-3. Policz mAP na zbiorze dev używając pretrenowanego modelu (z mapowaniem lub tylko dla klas wspólnych).
+3. Policz mAP na zbiorze `val` używając pretrenowanego modelu (z mapowaniem lub tylko dla klas wspólnych).
 4. Zapisz w dzienniku: które klasy działają, które nie, jak wypadają światła i noc.
 
 **Pytania kontrolne**
@@ -208,9 +209,9 @@ Pliki, które właśnie pobierasz, przenieś do `data/raw/` **po** zakończeniu 
 
 **Co zrobić**
 1. Zacznij od sanity checku: trening na 16–32 obrazach przez wiele epok. Model powinien niemal idealnie je zapamiętać. Jeśli nie — wróć do etapu 3.
-2. Pierwszy właściwy trening: najmniejszy model, `imgsz=640`, podzbiór treningowy z etapu 3, kilkanaście–kilkadziesiąt epok. Lokalnie na MPS albo na Colab/Kaggle.
+2. Pierwszy właściwy trening: najmniejszy model, `imgsz=640`, podzbiór treningowy z etapu 3, kilkanaście–kilkadziesiąt epok. Lokalnie na MPS, na własnym PC z GPU albo na Colab/Kaggle.
 3. Przeczytaj katalog wyników treningu: `results.csv`, krzywe loss i metryk, krzywe PR/F1, macierz pomyłek, podglądy batchy (`train_batch*.jpg`, `val_batch*_pred.jpg`).
-4. Wczytaj najlepszy checkpoint i zrób inferencję na kilku obrazach z dev.
+4. Wczytaj najlepszy checkpoint i zrób inferencję na kilku obrazach z `val`.
 5. Uruchom **własny** kod mAP z etapu 2 na predykcjach i porównaj z liczbą raportowaną przez Ultralytics. Wyjaśnij różnice (np. progi, interpolacja).
 
 **Pytania kontrolne**

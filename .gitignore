@@ -18,6 +18,7 @@ runs/
 *.mov
 
 # Model weights and exports
+weights/
 *.pt
 *.pth
 *.onnx
