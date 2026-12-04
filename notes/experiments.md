@@ -81,3 +81,29 @@ Wspólne: `yolo26n.pt`, `fraction=0.002` (ok. 30 obrazów train), `batch=8`, `im
 6. W logu nie ma `dfl_loss` (jest `l1_loss`): YOLO26 nie ma składowej DFL. MPS zgłasza ostrzeżenie o braku deterministycznej implementacji jednej operacji (nieszkodliwe, ale wyniki na MPS nie są w pełni powtarzalne).
 
 **Status:** sanity check zaliczony, można trenować na pełnym zbiorze.
+
+### 5.2 Pierwszy właściwy trening (15 000 obrazów): hipoteza przed treningiem
+
+**Planowane ustawienia:** `yolo26n`, `imgsz=640`, `epochs=30`, `batch=16` (docelowo 32 na RTX 3090), domyślne augmentacje i harmonogram lr, walidacja włączona, 10 klas, `name=baseline_n_e30`. To punkt odniesienia dla etapu 6, więc w tym biegu nie zmieniam nic poza tym, co wyżej.
+
+**Rozmiar batcha: ustalenia**
+- Obraz 640×360 ma 230 400 pikseli, czyli ok. 0,7 MB w uint8 (pierwotnie źle policzone 10× za dużo).
+- Limitem jest pamięć GPU (VRAM, 24 GB w RTX 3090), a nie RAM. VRAM zajmują głównie aktywacje zapamiętane do propagacji wstecznej (rosną liniowo z batchem), do tego wagi, gradienty i stany optymalizatora; obraz wchodzi do sieci jako float i dopełniony do 640×640.
+- Dane z logu na MPS: `batch=8` ≈ 3,2 GB. Skalowanie do 32 daje rząd kilkunastu GB. Po pierwszej epoce sprawdzę `nvidia-smi`.
+
+**Liczebność klas w 15 000 obrazach train (obiekty / obrazy z klasą):**
+car 153 175 / 14 836, traffic sign 51 068 / 12 214, traffic light 39 673 / 8 392, person 20 169 / 4 770, truck 6 449 / 4 072, bus 2 545 / 1 963, bike 1 607 / 958, rider 991 / 778, motor 600 / 470, **train 33 / 31**.
+
+**Hipoteza:**
+1. Największy wzrost AP względem baseline'u spodziewam się dla klas, w których baseline był słaby, a przykładów jest sporo: `traffic light` (0,05) i `person` (0,19). `bike` (0,07) i `motor` (0,02) też zyskają, ale mają tylko 600–1600 obiektów.
+2. `rider` i `traffic sign` nie mają baseline'u (COCO ich nie zna), więc oceniam je tylko wartością bezwzględną i w kolejnych eksperymentach. Przewiduję, że `rider` będzie jedną z najsłabszych klas (991 obiektów, podobny do `person`).
+3. `train` (33 obiekty w 31 obrazach) się nie nauczy: AP bliskie zera lub bardzo niestabilne.
+4. Klasy `rider` nie eliminuję ani nie łączę z `person` przed tym biegiem. Decyzję o łączeniu podejmę w etapie 6, na podstawie wyniku.
+5. Plateau mAP spodziewam się po ok. 20–30 epokach; jeśli krzywe wciąż rosną po 30, wydłużę trening.
+
+**Kryteria sukcesu (ustalone przed treningiem):**
+- Główne: mAP50-95 na 8 wspólnych klasach (porównywalnych z baseline'em 0,149) ≥ 0,30, czyli co najmniej dwukrotnie wyższe. *Próg to propozycja startowa, do skorygowania po zobaczeniu wyniku; zmianę zapiszę osobno.*
+- Per klasa: AP wyższe niż w baseline dla person, car, truck, bus, motor, bike, traffic light.
+- Zdrowie treningu: brak rozbieżności (val loss nie rośnie wyraźnie przy spadającym train loss), mAP rośnie przez większość epok.
+
+**Wynik:** (do uzupełnienia po treningu)
