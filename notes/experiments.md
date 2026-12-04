@@ -58,3 +58,26 @@ Wniosek: różnica jest minimalna (+0,005 dla `person`), więc konwencja etykiet
 - Policzyć liczbę obiektów `motor` / `bike` w próbce (czy niski AP to efekt małej próbki).
 - Opcjonalnie `imgsz=1280` (wpływ rozdzielczości na światła i małe obiekty).
 - Policzyć na całym val (2 001 obrazów).
+
+## Etap 5 — Pierwszy fine-tuning
+
+### 5.1 Sanity check (overfit na ~30 obrazach)
+
+**Cel:** sprawdzić, czy cały potok (etykiety, `data.yaml`, kod treningu) działa: model ma niemal zapamiętać mały zbiór.
+
+Wspólne: `yolo26n.pt`, `fraction=0.002` (ok. 30 obrazów train), `batch=8`, `imgsz=640`, MPS, `val=False`, `seed=0`.
+
+| Bieg | Ustawienia | box_loss (start → koniec) | cls_loss (start → koniec) |
+|---|---|---|---|
+| `sanity-2` | 50 epok, domyślne augmentacje i harmonogram lr (`lr0=0.01`, `lrf=0.01`, warmup 3 epoki) | 2,34 → 2,15 | 3,97 → 1,90 |
+| `sanity_noaug` | 200 epok, `--sanity`: bez augmentacji, AdamW, `lr0=1e-3`, `lrf=1.0` (stały lr), bez warmupu | 2,36 → **0,59** | 4,13 → **0,22** |
+
+**Wnioski:**
+1. Pierwszy bieg wyglądał jak porażka, ale przyczyną były parametry testu, a nie dane: mozaika i inne augmentacje pokazują za każdym razem inne wersje obrazów (nie da się ich zapamiętać), ok. 200 kroków to bardzo mało, a lr spadał do ok. 2e-5.
+2. Po wyłączeniu augmentacji, stałym lr i 200 epokach loss spada stale (brak skoków i `nan`). `train_batch0.jpg` potwierdza poprawność etykiet (boxy na autach, światłach, znakach, pieszych).
+3. Walidacja na całym `val` pozostaje słaba (mAP50 = 0,066, val box_loss 2,69, val cls_loss 3,33 przy treningowych 0,59 i 0,22), czyli model zapamiętał 30 obrazów i nie uogólnia. To oczekiwany overfitting, a nie błąd.
+4. Krzywa F1–pewność: tylko `car` osiąga F1 ok. 0,46, reszta klas poniżej 0,2 (za mało przykładów w 30 obrazach).
+5. Sanity check wymaga wyłączenia augmentacji i malejącego lr. W repo służy do tego `python -m src.detection.train --sanity ...`.
+6. W logu nie ma `dfl_loss` (jest `l1_loss`): YOLO26 nie ma składowej DFL. MPS zgłasza ostrzeżenie o braku deterministycznej implementacji jednej operacji (nieszkodliwe, ale wyniki na MPS nie są w pełni powtarzalne).
+
+**Status:** sanity check zaliczony, można trenować na pełnym zbiorze.
