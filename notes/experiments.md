@@ -106,4 +106,55 @@ car 153 175 / 14 836, traffic sign 51 068 / 12 214, traffic light 39 673 / 8 392
 - Per klasa: AP wyższe niż w baseline dla person, car, truck, bus, motor, bike, traffic light.
 - Zdrowie treningu: brak rozbieżności (val loss nie rośnie wyraźnie przy spadającym train loss), mAP rośnie przez większość epok.
 
-**Wynik:** (do uzupełnienia po treningu)
+**Wynik:** bieg `baseline_n_e30` (PC, RTX 3090, `batch=32`, 30 epok, ok. 36 min, ok. 72 s na epokę). Wagi i wykresy: `runs/pc/baseline_n_e30/` (poza gitem).
+
+**Metryki końcowe** (log Ultralytics, 10 klas, cały val 2 001 obrazów; epoka 30, najlepsza epoka 29):
+
+| Metryka | Wartość |
+|---|---|
+| mAP50-95 | 0,206 (najlepsza 0,207) |
+| mAP50 | 0,390 |
+| precision / recall | 0,608 / 0,369 |
+| box_loss train / val | 1,983 / 1,972 |
+| cls_loss train / val | 1,211 / 1,245 |
+
+**AP50-95 per klasa** (Ultralytics, 2 001 obrazów) vs baseline COCO (torchmetrics, 500 obrazów). Protokoły się różnią, więc porównanie orientacyjne:
+
+| Klasa | Baseline | Po treningu |
+|---|---|---|
+| person | 0,191 | 0,231 |
+| rider | brak | 0,096 |
+| car | 0,288 | 0,417 |
+| truck | 0,215 | 0,346 |
+| bus | 0,203 | 0,354 |
+| train | brak GT | 0,000 (2 obiekty w val) |
+| motor | 0,024 | 0,115 |
+| bike | 0,070 | 0,103 |
+| traffic light | 0,049 | 0,162 |
+| traffic sign | brak | 0,247 |
+
+**Ocena kryteriów:**
+- **Główne: NIE spełnione.** Przybliżone mAP50-95 na klasach wspólnych: ok. 0,247 (średnia 7 klas z GT, bez `train`) lub ok. 0,216 (z `train` = 0); próg to 0,30. To szacunek z tabeli Ultralytics; dokładne porównanie na tych samych 500 obrazach i 8 klasach (torchmetrics) jest jeszcze do zrobienia. Progu nie zmieniam po fakcie.
+- Per klasa: spełnione, wszystkie 7 klas powyżej baseline'u.
+- Zdrowie treningu: spełnione, train i val loss spadają razem do końca, brak overfittingu.
+
+**Hipoteza vs wynik:**
+1. `traffic light` zyskał najwięcej wśród oczekiwanych (×3,3), ale `person` tylko +0,04 (słabiej, niż zakładałem). Zaskoczył `motor` (×4,8 przy ok. 600 obiektach).
+2. `rider` jest najsłabszą klasą (0,096, poza `train`), `bike` tuż obok (0,103). Zgodnie z hipotezą.
+3. `train`: AP = 0. Zgodnie z hipotezą, ale w val są tylko 2 obiekty, więc nic to nie dowodzi.
+5. Plateau: tak. Przyrost mAP50-95 na epokę: 0,0017 (epoki 15–20), 0,0003 (20–25), 0,0005 (25–30). Uwaga: lr spadł pod koniec do ok. 0, więc spłaszczenie jest częściowo skutkiem harmonogramu lr, a nie tylko wyczerpania modelu.
+
+**Diagnostyka:**
+- To nie overfitting, tylko niedouczenie lub ograniczenie modelu i danych: obie straty są wciąż wysokie i bliskie sobie.
+- Macierz pomyłek (znormalizowana po klasie prawdziwej): 36 % `rider` rozpoznawanych jako `person` i 25 % pominiętych; `truck` → `car` 31 %; `bus` → `car` 25 % i → `truck` 20 %; `bike` i `motor` mylone ze sobą, ok. 25–29 % tych klas pomijane; 34 % fałszywych alarmów to `car` (prawdopodobnie nieoznaczone odległe auta).
+- Krzywa PR: `car` wysoko (AP50 = 0,70); `rider`, `motor`, `bike` nie przekraczają recall ≈ 0,6.
+
+**Prawdopodobne przyczyny (hipotezy, niesprawdzone):** rozdzielczość 640 przy obrazach 1280×720 (małe obiekty: światła, znaki, odległe auta), mały model (`yolo26n`, 2,4 mln parametrów), 15 000 z 70 000 obrazów, mało przykładów `rider`/`motor`/`bike`. Próg 0,30 był moją propozycją bez empirycznego uzasadnienia i mógł być zbyt ambitny.
+
+**Plan etapu 6 (po jednej zmiennej):**
+1. `imgsz=960` (potem ewentualnie 1280); VRAM ma zapas (7 z 24 GB), czas epoki wzrośnie orientacyjnie ok. 2,25×.
+2. `yolo26s` zamiast `n`.
+3. Więcej danych (30 tys. lub 70 tys. obrazów), wymaga konwersji kolejnych etykiet.
+4. Dłuższy trening lub inny harmonogram lr: niski priorytet.
+
+**Do zrobienia:** porównanie `best.pt` z baseline'em na tych samych 500 obrazach i 8 klasach (kod `eval_utils`, bez mapowania COCO → BDD dla predykcji modelu).
