@@ -16,3 +16,9 @@ tqdm
 tensorboard
 jupyter
 ipykernel
+
+# API (src/api)
+fastapi
+uvicorn[standard]
+python-multipart
+httpx          # tylko do testów (TestClient)
