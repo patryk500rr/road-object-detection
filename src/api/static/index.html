@@ -101,6 +101,12 @@ function renderClasses() {
   }
 }
 
+// ustaw imgsz na rozdzielczość, w jakiej model był trenowany
+function setDefaultImgsz() {
+  const m = currentModel();
+  if (m && m.imgsz) $("imgsz").value = m.imgsz;
+}
+
 function selectedClasses() {
   const all = [...$("classes").querySelectorAll("input")];
   const on = all.filter(cb => cb.checked).map(cb => cb.value);
@@ -113,8 +119,9 @@ async function init() {
   const data = await r.json();
   models = data.models;
   for (const m of models) $("model").add(new Option(m.label, m.id));
-  for (const s of data.imgsz) $("imgsz").add(new Option(s, s, false, s === 640));
+  for (const s of data.imgsz) $("imgsz").add(new Option(s, s));
   renderClasses();
+  setDefaultImgsz();
   setStatus(`Urządzenie serwera: ${data.device}`);
 }
 
@@ -177,7 +184,7 @@ function show(data) {
 
 $("file").addEventListener("change", () => { $("run").disabled = !$("file").files.length; run(); });
 $("run").addEventListener("click", run);
-$("model").addEventListener("change", () => { renderClasses(); schedule(); });
+$("model").addEventListener("change", () => { renderClasses(); setDefaultImgsz(); schedule(); });
 $("imgsz").addEventListener("change", schedule);
 for (const id of ["conf", "iou"]) {
   $(id).addEventListener("input", () => { $(id + "Out").textContent = Number($(id).value).toFixed(2); schedule(); });
