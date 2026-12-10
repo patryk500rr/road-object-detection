@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "road-object-detection"
+version = "0.1.0"
+description = "Detekcja obiektów drogowych (BDD100K): Ultralytics YOLO oraz własne mini-YOLO w PyTorch"
+requires-python = ">=3.10"
+# Zależności zostają w requirements*.txt (tu celowo pusto), żeby `pip install -e .`
+# nie próbował niczego dociągać ani zmieniać wersji torch/torchvision.
+dependencies = []
+
+[tool.setuptools.packages.find]
+# Pakiet główny to `src` (z podpakietami src.api, src.detection, src.mini_yolo),
+# dzięki czemu importy wyglądają tak samo jak dotąd: `from src.mini_yolo.data import ...`
+include = ["src*"]
