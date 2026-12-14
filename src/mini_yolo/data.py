@@ -1,4 +1,5 @@
-"""Dane dla mini-YOLO: wczytywanie etykiet (i dalej Dataset, enkoder siatki)."""
+"""Dane dla mini-YOLO: wczytywanie etykiet, `CarDataset`, `collate_fn` oraz
+kodowanie etykiet do siatki (`encode`) i z powrotem do boxów (`decode`)."""
 from pathlib import Path
 import yaml
 import torch
@@ -37,10 +38,12 @@ def load_label(path):
 class CarDataset(torch.utils.data.Dataset):
     """Zbiór obrazów BDD100K z samochodami (mini-YOLO v1, jedna klasa).
 
-    W `__init__` tylko zbiera ścieżki do obrazów i etykiet (nic nie wczytuje do
-    pamięci), a obraz z etykietami wczytuje dopiero `__getitem__`. Do zbioru
-    trafiają wyłącznie obrazy, które mają co najmniej jeden samochód (patrz
-    `load_label`). Obrazy bez pliku etykiet są pomijane z komunikatem.
+    W `__init__` zbiera ścieżki do obrazów i etykiet. Obrazów nie wczytuje, ale
+    otwiera każdy plik etykiet (przez `load_label`), żeby sprawdzić, czy jest w
+    nim samochód; same etykiety nie są trzymane w pamięci. Obraz i etykiety
+    wczytuje dopiero `__getitem__`. Do zbioru trafiają wyłącznie obrazy, które
+    mają co najmniej jeden samochód. Obrazy bez pliku etykiet są pomijane z
+    komunikatem.
 
     Zakłada układ katalogów jak w Ultralytics: `<katalog yaml>/labels/<subset>/`
     z plikami `.txt` o tych samych nazwach co obrazy, a ścieżkę do obrazów
@@ -54,7 +57,7 @@ class CarDataset(torch.utils.data.Dataset):
             backbone'u z krokiem 32 powinien dzielić się przez 32.
         img_exts: dozwolone rozszerzenia plików obrazów (małymi literami).
 
-    Zwraca z `__getitem__(idx)` parę `(img, label)`:
+    Zwraca z `__getitem__(idx)` jedną parę `(img, label)` (jeden obraz, nie batch):
         img: tensor `float32` `(3, imgsz, imgsz)`, RGB, wartości 0-1.
         label: tensor `float32` `(N, 5)`, wiersz `[0, cx, cy, w, h]` w formacie
             `xywhn` (znormalizowany, więc zmiana rozmiaru go nie zmienia).
@@ -112,10 +115,13 @@ def collate_fn(pairs):
     różną liczbę wierszy `N_i` (różna liczba samochodów na obrazie), więc nie
     da się ich ułożyć w jeden tensor i zostają listą. Używaj jako
     `DataLoader(ds, batch_size=8, collate_fn=collate_fn)` (bez nawiasów po nazwie).
+    Ręcznie wywołuj ją na **liście** par, np. `collate_fn([ds[0], ds[1]])`;
+    pojedyncza para `ds[0]` (bez listy) powoduje błąd rozpakowania.
 
     Args:
         pairs: lista długości `B` par `(img, label)`, tak jak zwraca
             `CarDataset.__getitem__`: `img` `(3, H, W)`, `label` `(N_i, 5)`.
+            Nie jest to pojedyncza para.
 
     Returns:
         Para `(images, labels)`: `images` to tensor `(B, 3, H, W)`, a `labels`
@@ -132,6 +138,9 @@ def collate_fn(pairs):
 
 def encode(label, S):
     """Koduje etykiety jednego obrazu do targetu siatki (styl YOLO v1).
+
+    Przyjmuje etykiety **jednego** obrazu, czyli tensor `(N, 5)`, a nie całą
+    listę etykiet z batcha. Dla batcha wywołuj ją w pętli po obrazach.
 
     Obraz jest dzielony na siatkę `S x S`. Każdy samochód trafia do komórki, w
     której leży jego środek: kolumna `j = int(cx * S)`, wiersz `i = int(cy * S)`
@@ -176,7 +185,26 @@ def encode(label, S):
 
     return grid_cell
 
+def encode_batch(labels, S):
+    return torch.stack([encode(lab, S) for lab in labels])
+
 def decode(target):
+    """Zamienia target siatki z `encode` z powrotem na listę boxów.
+
+    Działa odwrotnie do `encode`: dla każdej komórki z `obj == 1` odtwarza
+    środek w całym obrazie, `cx = (x + j) / S` i `cy = (y + i) / S`, gdzie `i`
+    to wiersz, a `j` kolumna. `w`, `h` i klasa są przepisywane bez zmian.
+    Boxy pominięte przy kolizji w `encode` nie wracają.
+
+    Args:
+        target: tensor `(S, S, 6)` z wierszami `[obj, x, y, w, h, klasa]`
+            (jeden obraz, nie batch).
+
+    Returns:
+        Tensor `(M, 5)` z wierszami `[klasa, cx, cy, w, h]` w formacie
+        `xywhn`, gdzie `M` to liczba zajętych komórek. Gdy nie ma żadnego
+        obiektu, zwraca `torch.zeros((0, 5))`.
+    """
     S = target.shape[0]
     boxes = []
 
@@ -192,7 +220,12 @@ def decode(target):
             cls = target[i, j, 5]
             boxes.append(torch.tensor([cls, cx, cy, w, h]))
 
+    if not boxes:
+        return torch.zeros((0, 5))
     return torch.stack(boxes, dim=0)
+
+def decode_batch(targets):
+    return [decode(t) for t in targets]
 
 
 
