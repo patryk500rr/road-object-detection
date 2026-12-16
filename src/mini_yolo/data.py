@@ -186,24 +186,40 @@ def encode(label, S):
     return grid_cell
 
 def encode_batch(labels, S):
+    """Koduje etykiety całego batcha (`encode` w pętli po obrazach).
+
+    Args:
+        labels: lista `B` tensorów `(N_i, 5)`, tak jak zwraca `collate_fn`.
+        S: rozmiar siatki.
+
+    Returns:
+        Tensor `(B, S, S, 6)`.
+    """
     return torch.stack([encode(lab, S) for lab in labels])
 
-def decode(target):
-    """Zamienia target siatki z `encode` z powrotem na listę boxów.
+def decode(target, conf):
+    """Zamienia siatkę (target z `encode` albo predykcję modelu) na listę boxów.
 
-    Działa odwrotnie do `encode`: dla każdej komórki z `obj == 1` odtwarza
+    Działa odwrotnie do `encode`: dla każdej komórki z `obj >= conf` odtwarza
     środek w całym obrazie, `cx = (x + j) / S` i `cy = (y + i) / S`, gdzie `i`
     to wiersz, a `j` kolumna. `w`, `h` i klasa są przepisywane bez zmian.
     Boxy pominięte przy kolizji w `encode` nie wracają.
 
+    Próg `conf` pozwala użyć tej samej funkcji dla targetu i dla predykcji.
+    Target ma `obj` równe dokładnie `0` albo `1`, więc działa z dowolnym
+    `conf` z przedziału `(0, 1]`. Predykcja ma `obj` ciągłe (po sigmoidzie),
+    więc box jest brany tylko wtedy, gdy model jest wystarczająco pewny.
+
     Args:
         target: tensor `(S, S, 6)` z wierszami `[obj, x, y, w, h, klasa]`
             (jeden obraz, nie batch).
+        conf: próg objectness; komórka jest brana, gdy `obj >= conf`
+            (np. `0.5` dla predykcji, `1.0` albo `0.5` dla targetu).
 
     Returns:
         Tensor `(M, 5)` z wierszami `[klasa, cx, cy, w, h]` w formacie
-        `xywhn`, gdzie `M` to liczba zajętych komórek. Gdy nie ma żadnego
-        obiektu, zwraca `torch.zeros((0, 5))`.
+        `xywhn`, gdzie `M` to liczba komórek z `obj >= conf`. Gdy nie ma
+        żadnej, zwraca `torch.zeros((0, 5))`.
     """
     S = target.shape[0]
     boxes = []
@@ -212,7 +228,7 @@ def decode(target):
         i = a % S
         j = a // S
 
-        if target[i, j, 0] == 1.:
+        if target[i, j, 0] >= conf:
             cx = (target[i, j, 1] + j) / S 
             cy = (target[i, j, 2] + i) / S
             w = target[i, j, 3]
@@ -224,8 +240,18 @@ def decode(target):
         return torch.zeros((0, 5))
     return torch.stack(boxes, dim=0)
 
-def decode_batch(targets):
-    return [decode(t) for t in targets]
+def decode_batch(targets, conf):
+    """Dekoduje siatki całego batcha (`decode` w pętli po obrazach).
+
+    Args:
+        targets: tensor `(B, S, S, 6)` (target albo predykcja modelu).
+        conf: próg objectness, jak w `decode`.
+
+    Returns:
+        Lista `B` tensorów `(M_i, 5)` `[klasa, cx, cy, w, h]`. To lista, a nie
+        jeden tensor, bo liczba boxów `M_i` różni się między obrazami.
+    """
+    return [decode(t, conf) for t in targets]
 
 
 
