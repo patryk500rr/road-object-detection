@@ -99,7 +99,7 @@ class CarDataset(torch.utils.data.Dataset):
     def __len__(self):
         assert len(self.imgs) == len(self.labels)
         return len(self.labels)
-    
+
     def __getitem__(self, idx):
         img = torchvision.io.decode_image(str(self.imgs[idx]), mode=torchvision.io.ImageReadMode.RGB)
         img = F.resize(img, [self.imgsz, self.imgsz], antialias=True)
@@ -107,6 +107,7 @@ class CarDataset(torch.utils.data.Dataset):
         label = load_label(self.labels[idx])
 
         return (img, label)
+
 
 def collate_fn(pairs):
     """Składa listę próbek z `CarDataset` w jeden batch dla `DataLoader`.
@@ -135,6 +136,7 @@ def collate_fn(pairs):
         labels.append(label)
 
     return torch.stack(images), labels
+
 
 def encode(label, S):
     """Koduje etykiety jednego obrazu do targetu siatki (styl YOLO v1).
@@ -179,11 +181,12 @@ def encode(label, S):
             grid_cell[i, j, 0] = 1.
             grid_cell[i, j, 1] = cx * S - j
             grid_cell[i, j, 2] = cy * S - i
-            grid_cell[i, j, 3] = w 
+            grid_cell[i, j, 3] = w
             grid_cell[i, j, 4] = h
-            grid_cell[i, j, 5] = cls 
+            grid_cell[i, j, 5] = cls
 
     return grid_cell
+
 
 def encode_batch(labels, S):
     """Koduje etykiety całego batcha (`encode` w pętli po obrazach).
@@ -196,6 +199,7 @@ def encode_batch(labels, S):
         Tensor `(B, S, S, 6)`.
     """
     return torch.stack([encode(lab, S) for lab in labels])
+
 
 def decode(target, conf):
     """Zamienia siatkę (target z `encode` albo predykcję modelu) na listę boxów.
@@ -224,21 +228,20 @@ def decode(target, conf):
     S = target.shape[0]
     boxes = []
 
-    for a in range(S*S):
-        i = a % S
-        j = a // S
-
-        if target[i, j, 0] >= conf:
-            cx = (target[i, j, 1] + j) / S 
-            cy = (target[i, j, 2] + i) / S
-            w = target[i, j, 3]
-            h = target[i, j, 4]
-            cls = target[i, j, 5]
-            boxes.append(torch.tensor([cls, cx, cy, w, h]))
+    for j in range(S):          # kolumna (zewnętrzna pętla, jak w oryginale: kolejność boxów bez zmian)
+        for i in range(S):      # wiersz
+            if target[i, j, 0] >= conf:
+                cx = (target[i, j, 1] + j) / S
+                cy = (target[i, j, 2] + i) / S
+                w = target[i, j, 3]
+                h = target[i, j, 4]
+                cls = target[i, j, 5]
+                boxes.append(torch.tensor([cls, cx, cy, w, h]))
 
     if not boxes:
         return torch.zeros((0, 5))
     return torch.stack(boxes, dim=0)
+
 
 def decode_batch(targets, conf):
     """Dekoduje siatki całego batcha (`decode` w pętli po obrazach).
@@ -252,9 +255,3 @@ def decode_batch(targets, conf):
         jeden tensor, bo liczba boxów `M_i` różni się między obrazami.
     """
     return [decode(t, conf) for t in targets]
-
-
-
-
-
-

@@ -9,7 +9,6 @@ Oś y rośnie w dół (jak w obrazie), więc y1 < y2.
 import torch
 
 
-
 def xywhn_to_xyxy(box):
     """Zamienia boxy z formatu `xywhn` na `xyxy`.
 
@@ -30,7 +29,6 @@ def xywhn_to_xyxy(box):
     x2 = cx + w/2.
     y2 = cy + h/2.
     return torch.stack([x1, y1, x2, y2], dim=-1)
-
 
 
 def xyxy_to_xywhn(box):
@@ -55,7 +53,6 @@ def xyxy_to_xywhn(box):
     return torch.stack([cx, cy, w, h], dim=-1)
 
 
-
 def box_iou(a, b, type='xyxy'):
     """Macierz IoU (intersection over union) między każdą parą boxów z `a` i `b`.
 
@@ -75,8 +72,8 @@ def box_iou(a, b, type='xyxy'):
 
     if type == "xywhn":
         a, b = xywhn_to_xyxy(a), xywhn_to_xyxy(b)
-    
-    
+
+
     a = a[:, None, :]
     b = b[None, :, :]
     total = (a[..., 2] - a[..., 0]) * (a[..., 3] - a[..., 1]) + (b[..., 2] - b[..., 0]) * (b[..., 3] - b[..., 1])
@@ -92,7 +89,6 @@ def box_iou(a, b, type='xyxy'):
 
 
     return IoU
-
 
 
 def nms(boxes, scores, iou_thr):
@@ -129,5 +125,3 @@ def nms(boxes, scores, iou_thr):
         return torch.zeros(0, dtype=torch.int64)
     else:
         return torch.tensor(keep, dtype=torch.int64)
-
-
