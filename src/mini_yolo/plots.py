@@ -139,9 +139,121 @@ def plot_detections(images, gts, preds=None, path="detections.png", ncols=4):
         if preds is not None:
             _draw_boxes(ax, preds[k]["boxes"], "red", preds[k]["scores"])
 
-    handles = [patches.Patch(edgecolor="lime", fill=False, label="label")]
+    handles = []
+    if any(len(g) for g in gts):
+        handles.append(patches.Patch(edgecolor="lime", fill=False, label="label"))
     if preds is not None:
         handles.append(patches.Patch(edgecolor="red", fill=False, label="pred"))
     fig.legend(handles=handles, loc="outside right upper")
     fig.savefig(path, dpi=100)
+    plt.close(fig)
+
+
+def plot_labels(labels, path, S=8):
+    """Rysuje `labels.png`: statystyki etykiet zbioru (jak `labels.jpg` w Ultralytics).
+
+    Panele: liczba instancji klasy, liczba samochodów na obraz, zajętość komórek
+    siatki `S x S` (pokazuje, gdzie leżą środki boxów), kształty boxów
+    (wyśrodkowane), położenie środków `x, y` i rozmiary `w, h`.
+
+    Args:
+        labels: lista tensorów `(N_i, 5)` `[klasa, cx, cy, w, h]` (xywhn), po jednym na obraz.
+        path: plik wyjściowy.
+        S: rozmiar siatki do panelu zajętości komórek.
+    """
+    boxes = np.concatenate([lab.numpy() for lab in labels]) if labels else np.zeros((0, 5))
+    per_image = [len(lab) for lab in labels]
+    cx, cy, w, h = boxes[:, 1], boxes[:, 2], boxes[:, 3], boxes[:, 4]
+
+    fig, axs = plt.subplots(2, 3, figsize=(15, 9), layout="constrained")
+
+    axs[0, 0].bar(["car"], [len(boxes)], color="C0")
+    axs[0, 0].set_title("instances")
+
+    axs[0, 1].hist(per_image, bins=range(0, max(per_image, default=1) + 2), color="C0", rwidth=0.9)
+    axs[0, 1].set_title("cars per image")
+    axs[0, 1].set_xlabel("cars")
+
+    occ = axs[0, 2].hist2d(cx, cy, bins=S, range=[[0, 1], [0, 1]], cmap="viridis")
+    axs[0, 2].invert_yaxis()
+    axs[0, 2].set_title(f"box centers per {S}x{S} grid cell")
+    fig.colorbar(occ[3], ax=axs[0, 2])
+
+    sample = boxes[np.random.default_rng(0).permutation(len(boxes))[:1000]]
+    for _, _, _, bw, bh in sample:
+        axs[1, 0].add_patch(patches.Rectangle((0.5 - bw / 2, 0.5 - bh / 2), bw, bh,
+                                              fill=False, edgecolor="C0", alpha=0.05))
+    axs[1, 0].set_xlim(0, 1)
+    axs[1, 0].set_ylim(1, 0)
+    axs[1, 0].set_title("box shapes (centered, up to 1000)")
+
+    xy = axs[1, 1].hist2d(cx, cy, bins=50, range=[[0, 1], [0, 1]], cmap="viridis")
+    axs[1, 1].invert_yaxis()
+    axs[1, 1].set_title("x, y (centers)")
+    axs[1, 1].set_xlabel("x")
+    axs[1, 1].set_ylabel("y")
+
+    wh = axs[1, 2].hist2d(w, h, bins=50, range=[[0, 1], [0, 1]], cmap="viridis")
+    axs[1, 2].set_title("width, height")
+    axs[1, 2].set_xlabel("w")
+    axs[1, 2].set_ylabel("h")
+
+    fig.suptitle(f"Labels: {len(labels)} images, {len(boxes)} cars", fontsize=15)
+    fig.savefig(path, dpi=100)
+    plt.close(fig)
+
+
+def plot_curve(x, y, path, xlabel, ylabel, label, best=None):
+    """Rysuje pojedynczą krzywą (np. `PR_curve.png`) w stylu Ultralytics.
+
+    Args:
+        x, y: dane krzywej.
+        path: plik wyjściowy.
+        xlabel, ylabel: podpisy osi.
+        label: podpis w legendzie (np. `"car 0.512"`).
+        best: opcjonalnie `(x, y)` punktu do zaznaczenia (np. najlepszy F1).
+    """
+    fig, ax = plt.subplots(figsize=(9, 6), layout="constrained")
+    ax.plot(x, y, linewidth=3, color="blue", label=label)
+    if best is not None:
+        ax.plot(*best, marker="o", color="red", markersize=8)
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel(ylabel)
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1.05)
+    ax.grid(alpha=0.3)
+    ax.legend(loc="lower left")
+    ax.set_title(f"{ylabel}-{xlabel} Curve")
+    fig.savefig(path, dpi=250)
+    plt.close(fig)
+
+
+def plot_confusion_matrix(cm, path, normalize=False, names=("car", "background")):
+    """Rysuje macierz pomyłek (jak `confusion_matrix.png` w Ultralytics).
+
+    Args:
+        cm: macierz `2 x 2` z `confusion_counts`: wiersze to predykcja, kolumny to prawda.
+        path: plik wyjściowy.
+        normalize: gdy `True`, każda kolumna (prawda) jest dzielona przez swoją
+            sumę, więc wartości to ułamki.
+        names: nazwy klasy i tła.
+    """
+    cm = np.asarray(cm, dtype=float)
+    if normalize:
+        cm = cm / np.maximum(cm.sum(0, keepdims=True), 1e-9)
+
+    fig, ax = plt.subplots(figsize=(6, 5), layout="constrained")
+    im = ax.imshow(cm, cmap="Blues", vmin=0, vmax=1 if normalize else None)
+    fig.colorbar(im, ax=ax)
+    ax.set_xticks(range(2), names)
+    ax.set_yticks(range(2), names)
+    ax.set_xlabel("True")
+    ax.set_ylabel("Predicted")
+    for i in range(2):
+        for j in range(2):
+            txt = f"{cm[i, j]:.2f}" if normalize else f"{int(cm[i, j])}"
+            ax.text(j, i, txt, ha="center", va="center",
+                    color="white" if cm[i, j] > cm.max() / 2 else "black")
+    ax.set_title("Confusion Matrix" + (" Normalized" if normalize else ""))
+    fig.savefig(path, dpi=250)
     plt.close(fig)

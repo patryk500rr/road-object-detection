@@ -6,10 +6,14 @@ Uruchamiaj z katalogu głównego projektu:
 Wyniki trafiają do `<results_dir>/<name>/`:
     args.yaml            parametry runu
     results.csv          metryki z każdej epoki (zapisywane na bieżąco)
-    results.png          wykresy wszystkich kolumn z results.csv (surowe + wygładzone)
+    results.png          wykresy wszystkich kolumn z results.csv (odświeżane co epokę)
     loss_per_epoch.png   strata train vs val
-    train_batch0.png     pierwsze obrazy treningowe z etykietami
-    val_pred.png         obrazy walidacyjne: etykiety (zielone) i predykcje najlepszego modelu (czerwone)
+    labels.png           statystyki etykiet zbioru train
+    train_batch{0,1,2}_labels.png   pierwsze obrazy treningowe z etykietami
+    val_batch{0,1,2}_labels.png     te same obrazy val z etykietami (zielone)
+    val_batch{0,1,2}_pred.png       te same obrazy val z predykcjami najlepszego modelu
+    PR_curve.png, F1_curve.png, P_curve.png, R_curve.png   krzywe na zbiorze val (najlepszy model)
+    confusion_matrix.png, confusion_matrix_normalized.png   macierz pomyłek (conf 0.25, IoU 0.5)
     weights/last.pt      wagi po ostatniej epoce
     weights/best.pt      wagi z najlepszą "fitness" (0.1 * mAP50 + 0.9 * mAP50-95)
 """
@@ -23,11 +27,13 @@ import yaml
 from torch.optim import AdamW
 from torch.utils.data import DataLoader, Subset
 
-from src.mini_yolo.data import CarDataset, collate_fn, encode_batch
+from src.mini_yolo.data import CarDataset, collate_fn, encode_batch, load_label
 from src.mini_yolo.loss import yolo_loss
-from src.mini_yolo.metrics import map_scores, new_map_metric, update_map
+from src.mini_yolo.metrics import (confusion_counts, map_scores, match_detections, new_map_metric,
+                                   pr_curves, update_map)
 from src.mini_yolo.model import MiniYOLO
-from src.mini_yolo.plots import plot_detections, plot_loss_epoch, plot_results
+from src.mini_yolo.plots import (plot_confusion_matrix, plot_curve, plot_detections, plot_labels,
+                                 plot_loss_epoch, plot_results)
 from src.mini_yolo.predict import predict_batch
 
 LOSS_KEYS = ("loss", "xy", "wh", "obj", "noobj")
@@ -75,11 +81,51 @@ def save_checkpoint(path, model, epoch, args):
     torch.save({"model": model.state_dict(), "epoch": epoch, "S": args.S, "imgsz": args.imgsz}, path)
 
 
-def save_preview(model, dataset, path, args, n=8, with_preds=True):
-    """Zapisuje obrazy z etykietami (i opcjonalnie predykcjami modelu) do `path`."""
-    images, labels = collate_fn([dataset[i] for i in range(min(n, len(dataset)))])
-    preds = predict_batch(model, images, args.S, args.imgsz, args.device) if with_preds else None
-    plot_detections(images, labels, preds, path)
+def dataset_labels(ds):
+    """Etykiety wszystkich obrazów zbioru (lista tensorów `(N, 5)`), także dla `Subset`."""
+    if isinstance(ds, Subset):
+        return [load_label(ds.dataset.labels[i]) for i in ds.indices]
+    return [load_label(p) for p in ds.labels]
+
+
+def save_batches(model, dataset, path, name, args, n_batches=3, batch=16, with_preds=False, conf=0.25):
+    """Zapisuje pierwsze `n_batches` batchy jako `<name>_batch{i}_labels.png` (i `_pred.png`).
+
+    Te same obrazy (pierwsze w zbiorze) są rysowane za każdym razem, więc
+    predykcje można porównywać między runami. Predykcje to detekcje z
+    `score >= conf` po NMS.
+    """
+    for b in range(n_batches):
+        idx = range(b * batch, min((b + 1) * batch, len(dataset)))
+        if len(idx) == 0:
+            break
+        images, labels = collate_fn([dataset[i] for i in idx])
+        plot_detections(images, labels, None, path / f"{name}_batch{b}_labels.png")
+        if with_preds:
+            preds = predict_batch(model, images, args.S, args.imgsz, args.device, conf=conf)
+            plot_detections(images, [torch.zeros((0, 5))] * len(images), preds, path / f"{name}_batch{b}_pred.png")
+
+
+def save_val_plots(model, loader, path, args):
+    """Wykresy po treningu na najlepszym modelu: krzywe P/R/F1/PR i macierz pomyłek."""
+    matches = match_detections(model, loader, args.S, args.imgsz, args.device)
+    c = pr_curves(matches)
+    best = c["best_conf"]
+    i = int(round(best * (len(c["conf"]) - 1)))
+
+    plot_curve(c["pr_recall"], c["pr_precision"], path / "PR_curve.png", "Recall", "Precision",
+               f"car {c['ap50']:.3f} mAP@0.5")
+    plot_curve(c["conf"], c["f1"], path / "F1_curve.png", "Confidence", "F1",
+               f"car {c['best_f1']:.2f} at {best:.3f}", (best, c["f1"][i]))
+    plot_curve(c["conf"], c["precision"], path / "P_curve.png", "Confidence", "Precision",
+               f"car {c['precision'][i]:.2f} at {best:.3f}", (best, c["precision"][i]))
+    plot_curve(c["conf"], c["recall"], path / "R_curve.png", "Confidence", "Recall",
+               f"car {c['recall'][i]:.2f} at {best:.3f}", (best, c["recall"][i]))
+
+    cm = confusion_counts(matches, conf=0.25)     # próg 0.25 jak w Ultralytics
+    plot_confusion_matrix(cm, path / "confusion_matrix.png")
+    plot_confusion_matrix(cm, path / "confusion_matrix_normalized.png", normalize=True)
+    print(f"Najlepszy F1: {c['best_f1']:.3f} przy conf {best:.3f}, AP@0.5 (all-points): {c['ap50']:.4f}")
 
 
 def train_one_epoch(model, loader, optimizer, args):
@@ -156,7 +202,8 @@ def main():
     print(f"Wyniki zapisywane w: {path}")
     with open(path / "args.yaml", "w") as f:
         yaml.safe_dump(vars(args), f, sort_keys=False)
-    save_preview(model, ds_train, path / "train_batch0.png", args, with_preds=False)
+    plot_labels(dataset_labels(ds_train), path / "labels.png", S=args.S)
+    save_batches(model, ds_train, path, "train", args)
 
     cols = (["epoch", "time"]
             + [f"{'loss' if k == 'loss' else 'loss_' + k}_train" for k in LOSS_KEYS]
@@ -188,6 +235,7 @@ def main():
                 best_fitness = fitness
                 save_checkpoint(path / "weights" / "best.pt", model, epoch, args)
 
+            plot_results(results_path)      # results.png odświeżane co epokę, jak w Ultralytics
             print(f"\r\033[Kepoch {epoch}/{args.epochs}   loss train: {train['loss']:.4f}   "
                   f"loss val: {val['loss']:.4f}   mAP50: {scores['map50']:.4f}   "
                   f"mAP50-95: {scores['map']:.4f}   time: {t:.1f}s")
@@ -196,7 +244,8 @@ def main():
 
     if (path / "weights" / "best.pt").exists():
         model.load_state_dict(torch.load(path / "weights" / "best.pt", map_location=args.device)["model"])
-        save_preview(model, ds_val, path / "val_pred.png", args)
+        save_batches(model, ds_val, path, "val", args, with_preds=True)
+        save_val_plots(model, loader_val, path, args)
     if len(pd.read_csv(results_path)) > 0:
         plot_results(results_path)
         plot_loss_epoch(results_path)
