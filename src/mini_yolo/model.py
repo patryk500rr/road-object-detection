@@ -121,10 +121,7 @@ class MiniYOLOResNet18_S16(nn.Module):
         if not self.head_decoupled:
             x = self.head(x)
         else:
-            obj = torch.sigmoid(self.obj(x))
-            box = self.box(x)
-            cls = torch.sigmoid(self.cls(x))
-            x = torch.cat([obj, box, cls], dim=1)
+            x = torch.cat([self.obj(x), self.box(x), self.cls(x)], dim=1)
         return torch.permute(torch.sigmoid(x), (0, 2, 3, 1))
 
 

@@ -63,6 +63,8 @@ def parse_args():
     p.add_argument("--model", choices=list(MODELS), default="mini",
                    help="architektura: mini (własny backbone, stride 32) albo "
                         "resnet18_s16 (ResNet18 + neck z layer3, stride 16)")
+    p.add_argument("--head_decoupled", action="store_true",
+                   help="osobne gałęzie obj / box / cls w głowie (tylko dla --model resnet18_s16)")
     p.add_argument("--dropout", type=float, default=0.0, help="Dropout2d przed głową (0 = wyłączony)")
     p.add_argument("--augment", action="store_true", help="augmentacje zbioru train (flip, kolory, skala/przesunięcie)")
     p.add_argument("--workers", type=int, default=4, help="procesy DataLoadera")
@@ -74,7 +76,6 @@ def parse_args():
     p.add_argument("--results_dir", type=str, default="runs_mini_yolo")
     p.add_argument("--multiclass", action="store_true",
                    help="trenuj na wszystkich klasach z `names` w data.yaml (domyślnie tylko car jako klasa 0)")
-    p.add_argument("--head_decoupled", action="store_true",)
     return p.parse_args()
 
 
@@ -105,10 +106,12 @@ def make_dataset(args, subset):
 
 
 def save_checkpoint(path, model, epoch, args):
-    """Zapisuje checkpoint: wagi modelu, numer epoki oraz `S`, `imgsz`, `num_classes` i `names`
-    (żeby model dało się odtworzyć bez znajomości argumentów treningu)."""
+    """Zapisuje checkpoint: wagi modelu, numer epoki oraz `S`, `imgsz`, `num_classes`, `names`,
+    `arch` (nazwa architektury) i `head_decoupled` (żeby model dało się odtworzyć bez znajomości
+    argumentów treningu)."""
     torch.save({"model": model.state_dict(), "epoch": epoch, "S": args.S, "imgsz": args.imgsz,
-                "num_classes": args.num_classes, "names": args.names}, path)
+                "num_classes": args.num_classes, "names": args.names, "arch": args.model,
+                "head_decoupled": args.head_decoupled}, path)
 
 
 def dataset_labels(ds, args):
@@ -367,7 +370,9 @@ def main(model, loss_fn, optimizer, args=None):
 if __name__ == "__main__":
     args = parse_args()
     names = load_names(args.data, car_only=not args.multiclass)
-    model = MODELS[args.model][0](num_classes=len(names), dropout=args.dropout, head_decoupled=args.head_decoupled)
+    assert args.model != "mini" or not args.head_decoupled, "--head_decoupled działa tylko z --model resnet18_s16"
+    kwargs = {"head_decoupled": True} if args.head_decoupled else {}
+    model = MODELS[args.model][0](num_classes=len(names), dropout=args.dropout, **kwargs)
     optimizer = AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     loss_fn = v1_loss if args.loss == "v1" else functools.partial(iou_loss, type=args.loss)
     main(model, loss_fn, optimizer, args)
