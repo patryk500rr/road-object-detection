@@ -1,23 +1,27 @@
-"""Trening mini-YOLO: pętla train/val, mAP, wagi i wykresy jak w Ultralytics.
+"""Trening mini-YOLO (jedna klasa albo wiele): pętla train/val, mAP, wagi i wykresy jak w Ultralytics.
 
 Uruchamiaj z katalogu głównego projektu:
-    python -m src.mini_yolo.train --name exp --epochs 50
+    python -m src.mini_yolo.train --name exp --epochs 50                 # jedna klasa (car)
+    python -m src.mini_yolo.train --name exp --epochs 50 --multiclass    # wszystkie klasy z data.yaml
 
 Wyniki trafiają do `<results_dir>/<name>/`:
     args.yaml            parametry runu
-    results.csv          metryki z każdej epoki (zapisywane na bieżąco)
+    results.csv          straty (loss, xy, wh, obj, noobj, cls), mAP50, mAP50-95, mAR100 i lr z każdej epoki
+                         (zapisywane na bieżąco; podgląd na żywo: notebooks/03_watchdog.ipynb)
     results.png          wykresy wszystkich kolumn z results.csv (odświeżane co epokę)
     loss_per_epoch.png   strata train vs val
     labels.png           statystyki etykiet zbioru train
     train_batch{0,1,2}_labels.png   pierwsze obrazy treningowe z etykietami
     val_batch{0,1,2}_labels.png     te same obrazy val z etykietami (zielone)
     val_batch{0,1,2}_pred.png       te same obrazy val z predykcjami najlepszego modelu
-    PR_curve.png, F1_curve.png, P_curve.png, R_curve.png   krzywe na zbiorze val (najlepszy model)
-    confusion_matrix.png, confusion_matrix_normalized.png   macierz pomyłek (conf 0.25, IoU 0.5)
-    weights/last.pt      wagi po ostatniej epoce
+    PR_curve.png, F1_curve.png, P_curve.png, R_curve.png   krzywe per klasa i uśrednione (val, najlepszy model)
+    confusion_matrix.png, confusion_matrix_normalized.png   macierz pomyłek klas + tło (conf 0.25, IoU 0.5)
+    per_class.csv, per_class.png   instancje, P, R, AP50 i AP50-95 każdej klasy (val, najlepszy model)
+    weights/last.pt      wagi po ostatniej epoce (z `S`, `imgsz`, `num_classes`, `names`)
     weights/best.pt      wagi z najlepszą "fitness" (0.1 * mAP50 + 0.9 * mAP50-95)
 """
 import argparse
+import functools
 import time
 from pathlib import Path
 
@@ -27,32 +31,50 @@ import yaml
 from torch.optim import AdamW
 from torch.utils.data import DataLoader, Subset
 
-from src.mini_yolo.data import CarDataset, collate_fn, encode_batch, load_label
-from src.mini_yolo.loss import yolo_loss
-from src.mini_yolo.metrics import (confusion_counts, map_scores, match_detections, new_map_metric,
-                                   pr_curves, update_map)
-from src.mini_yolo.model import MiniYOLO
-from src.mini_yolo.plots import (plot_confusion_matrix, plot_curve, plot_detections, plot_labels,
-                                 plot_loss_epoch, plot_results)
+from src.mini_yolo.data import YoloDataset, collate_fn, encode_batch, load_label, load_names
+from src.mini_yolo.loss import iou_loss, v1_loss
+from src.mini_yolo.metrics import (class_curves, confusion_matrix, evaluate_map_per_class, map_scores,
+                                   match_detections, new_map_metric, per_class_report, update_map)
+from src.mini_yolo.model import MiniYOLO, MiniYOLOResNet18_S16
+from src.mini_yolo.plots import (plot_confusion_matrix, plot_curves, plot_detections, plot_labels,
+                                 plot_loss_epoch, plot_per_class, plot_results)
 from src.mini_yolo.predict import predict_batch
 
-LOSS_KEYS = ("loss", "xy", "wh", "obj", "noobj")
+# model -> (klasa, stride backbone'u); siatka musi spełniać S = imgsz // stride
+MODELS = {
+    "mini": (MiniYOLO, 32),
+    "resnet18_s16": (MiniYOLOResNet18_S16, 16),
+}
+LOSS_KEYS = ("loss", "xy", "wh", "obj", "noobj", "cls")
 BAR_WIDTH = 30
 
 
 def parse_args():
+    """Parsuje argumenty linii poleceń treningu (`python -m src.mini_yolo.train --help`)."""
     p = argparse.ArgumentParser(description="Trening mini-YOLO")
     p.add_argument("--name", default="exp", help="nazwa runu (przy istniejącej: name_2, name_3, ...)")
     p.add_argument("--data", default="data/yolo/data.yaml", help="ścieżka do data.yaml")
     p.add_argument("--epochs", type=int, default=50)
     p.add_argument("--batch", type=int, default=16)
     p.add_argument("--lr", type=float, default=1e-3)
-    p.add_argument("--S", type=int, default=8, help="rozmiar siatki (= imgsz // 32)")
+    p.add_argument("--weight_decay", type=float, default=0.01, help="weight decay w AdamW")
+    p.add_argument("--loss", choices=["v1", "complete", "generalized"], default="v1",
+                   help="strata: v1 (MSE jak w YOLO v1) albo iou_loss typu complete / generalized (CIoU / GIoU)")
+    p.add_argument("--model", choices=list(MODELS), default="mini",
+                   help="architektura: mini (własny backbone, stride 32) albo "
+                        "resnet18_s16 (ResNet18 + neck z layer3, stride 16)")
+    p.add_argument("--dropout", type=float, default=0.0, help="Dropout2d przed głową (0 = wyłączony)")
+    p.add_argument("--augment", action="store_true", help="augmentacje zbioru train (flip, kolory, skala/przesunięcie)")
+    p.add_argument("--workers", type=int, default=4, help="procesy DataLoadera")
+    p.add_argument("--S", type=int, default=8, help="rozmiar siatki (= imgsz // stride modelu: 32 dla mini, 16 dla resnet18_s16)")
     p.add_argument("--imgsz", type=int, default=256)
     p.add_argument("--fraction", type=float, default=1.0, help="ułamek zbioru train i val (do szybkich testów)")
     p.add_argument("--device", type=str,
                    default="cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
     p.add_argument("--results_dir", type=str, default="runs_mini_yolo")
+    p.add_argument("--multiclass", action="store_true",
+                   help="trenuj na wszystkich klasach z `names` w data.yaml (domyślnie tylko car jako klasa 0)")
+    p.add_argument("--head_decoupled", action="store_true",)
     return p.parse_args()
 
 
@@ -68,8 +90,13 @@ def make_run_dir(base, name):
 
 
 def make_dataset(args, subset):
-    """`CarDataset` dla `subset`; przy `--fraction < 1` losowa (stała) podpróbka."""
-    ds = CarDataset(args.data, subset, imgsz=args.imgsz)
+    """`YoloDataset` dla `subset`; przy `--fraction < 1` losowa (stała) podpróbka.
+
+    Augmentacje (`--augment`) dotyczą tylko zbioru train. Bez `--multiclass`
+    zbiór ma tylko samochody (klasa 0), z nim wszystkie klasy.
+    """
+    ds = YoloDataset(args.data, subset, imgsz=args.imgsz, augment=args.augment and subset == "train",
+                     car_only=not args.multiclass)
     if args.fraction < 1.0:
         k = max(1, int(len(ds) * args.fraction))
         idx = torch.randperm(len(ds), generator=torch.Generator().manual_seed(0))[:k].tolist()
@@ -78,14 +105,23 @@ def make_dataset(args, subset):
 
 
 def save_checkpoint(path, model, epoch, args):
-    torch.save({"model": model.state_dict(), "epoch": epoch, "S": args.S, "imgsz": args.imgsz}, path)
+    """Zapisuje checkpoint: wagi modelu, numer epoki oraz `S`, `imgsz`, `num_classes` i `names`
+    (żeby model dało się odtworzyć bez znajomości argumentów treningu)."""
+    torch.save({"model": model.state_dict(), "epoch": epoch, "S": args.S, "imgsz": args.imgsz,
+                "num_classes": args.num_classes, "names": args.names}, path)
 
 
-def dataset_labels(ds):
-    """Etykiety wszystkich obrazów zbioru (lista tensorów `(N, 5)`), także dla `Subset`."""
+def dataset_labels(ds, args):
+    """Etykiety wszystkich obrazów zbioru (lista tensorów `(N, 5)`), także dla `Subset`.
+
+    Args:
+        ds: `YoloDataset` albo `Subset` z niego.
+        args: argumenty treningu (`args.multiclass` wybiera tryb etykiet).
+    """
+    car_only = not args.multiclass
     if isinstance(ds, Subset):
-        return [load_label(ds.dataset.labels[i]) for i in ds.indices]
-    return [load_label(p) for p in ds.labels]
+        return [load_label(ds.dataset.labels[i], car_only=car_only) for i in ds.indices]
+    return [load_label(p, car_only=car_only) for p in ds.labels]
 
 
 def save_batches(model, dataset, path, name, args, n_batches=3, batch=16, with_preds=False, conf=0.25):
@@ -100,36 +136,76 @@ def save_batches(model, dataset, path, name, args, n_batches=3, batch=16, with_p
         if len(idx) == 0:
             break
         images, labels = collate_fn([dataset[i] for i in idx])
-        plot_detections(images, labels, None, path / f"{name}_batch{b}_labels.png")
+        plot_detections(images, labels, None, path / f"{name}_batch{b}_labels.png", names=args.names)
         if with_preds:
             preds = predict_batch(model, images, args.S, args.imgsz, args.device, conf=conf)
-            plot_detections(images, [torch.zeros((0, 5))] * len(images), preds, path / f"{name}_batch{b}_pred.png")
+            plot_detections(images, [torch.zeros((0, 5))] * len(images), preds,
+                            path / f"{name}_batch{b}_pred.png", names=args.names)
 
 
 def save_val_plots(model, loader, path, args):
-    """Wykresy po treningu na najlepszym modelu: krzywe P/R/F1/PR i macierz pomyłek."""
-    matches = match_detections(model, loader, args.S, args.imgsz, args.device)
-    c = pr_curves(matches)
-    best = c["best_conf"]
-    i = int(round(best * (len(c["conf"]) - 1)))
+    """Wykresy i tabela po treningu na najlepszym modelu (zbiór val), per klasa.
 
-    plot_curve(c["pr_recall"], c["pr_precision"], path / "PR_curve.png", "Recall", "Precision",
-               f"car {c['ap50']:.3f} mAP@0.5")
-    plot_curve(c["conf"], c["f1"], path / "F1_curve.png", "Confidence", "F1",
-               f"car {c['best_f1']:.2f} at {best:.3f}", (best, c["f1"][i]))
-    plot_curve(c["conf"], c["precision"], path / "P_curve.png", "Confidence", "Precision",
-               f"car {c['precision'][i]:.2f} at {best:.3f}", (best, c["precision"][i]))
-    plot_curve(c["conf"], c["recall"], path / "R_curve.png", "Confidence", "Recall",
-               f"car {c['recall'][i]:.2f} at {best:.3f}", (best, c["recall"][i]))
+    Zapisuje krzywe PR/F1/P/R (każda klasa osobną linią plus średnia po klasach
+    grubą niebieską), macierz pomyłek klas z tłem (zwykłą i znormalizowaną),
+    `per_class.csv` (instancje, P, R, AP50, AP50-95 każdej klasy) i `per_class.png`.
+    Tabelę wypisuje też na ekran.
+    """
+    names, C = args.names, args.num_classes
+    matches = match_detections(model, loader, args.S, args.imgsz, args.device, num_classes=C)
+    curves = class_curves(matches)
+    mean = curves["all"]
+    best = mean["best_conf"]
+    i = int(round(best * (len(mean["conf"]) - 1)))
+    per = curves["per_class"]
 
-    cm = confusion_counts(matches, conf=0.25)     # próg 0.25 jak w Ultralytics
-    plot_confusion_matrix(cm, path / "confusion_matrix.png")
-    plot_confusion_matrix(cm, path / "confusion_matrix_normalized.png", normalize=True)
-    print(f"Najlepszy F1: {c['best_f1']:.3f} przy conf {best:.3f}, AP@0.5 (all-points): {c['ap50']:.4f}")
+    def lines(xkey, ykey, label_fn):
+        return [(c["conf"] if xkey == "conf" else c["pr_recall"], c[ykey], f"{names[k]} {label_fn(c)}", k)
+                for k, c in per.items()]
+
+    plot_curves(path / "PR_curve.png", "Recall", "Precision",
+                lines("pr", "pr_precision", lambda c: f"{c['ap50']:.3f}"),
+                (mean["pr_recall"], mean["pr_precision"], f"all classes {mean['ap50']:.3f} mAP@0.5"))
+    plot_curves(path / "F1_curve.png", "Confidence", "F1",
+                lines("conf", "f1", lambda c: f"{c['best_f1']:.2f}"),
+                (mean["conf"], mean["f1"], f"all classes {mean['best_f1']:.2f} at {best:.3f}"),
+                (best, mean["f1"][i]))
+    plot_curves(path / "P_curve.png", "Confidence", "Precision",
+                lines("conf", "precision", lambda c: f"{c['precision'][i]:.2f}"),
+                (mean["conf"], mean["precision"], f"all classes {mean['precision'][i]:.2f} at {best:.3f}"),
+                (best, mean["precision"][i]))
+    plot_curves(path / "R_curve.png", "Confidence", "Recall",
+                lines("conf", "recall", lambda c: f"{c['recall'][i]:.2f}"),
+                (mean["conf"], mean["recall"], f"all classes {mean['recall'][i]:.2f} at {best:.3f}"),
+                (best, mean["recall"][i]))
+
+    cm = confusion_matrix(matches, C, conf=0.25)     # próg 0.25 jak w Ultralytics
+    plot_confusion_matrix(cm, path / "confusion_matrix.png", names)
+    plot_confusion_matrix(cm, path / "confusion_matrix_normalized.png", names, normalize=True)
+
+    map_pc = evaluate_map_per_class(model, loader, args.S, args.imgsz, args.device, C)
+    report = per_class_report(matches, curves, map_pc, names)
+    report.round(4).to_csv(path / "per_class.csv", index=False)
+    plot_per_class(report, path / "per_class.png")
+    print(report.round(3).to_string(index=False))
+    print(f"Najlepszy F1 (średnia po klasach): {mean['best_f1']:.3f} przy conf {best:.3f}, "
+          f"AP@0.5 (all-points, średnia po klasach): {mean['ap50']:.4f}")
 
 
-def train_one_epoch(model, loader, optimizer, args):
-    """Jedna epoka treningu; zwraca średnie straty (słownik z kluczami `LOSS_KEYS`)."""
+def train_one_epoch(model, loss_fn, loader, optimizer, args):
+    """Jedna epoka treningu; zwraca średnie straty (słownik z kluczami `LOSS_KEYS`).
+
+    Args:
+        model: `MiniYOLO` (przełączany na `train()`).
+        loss_fn: `loss_fn(pred, target, return_parts=True)` zwraca `(loss, parts)`,
+            np. `v1_loss`.
+        loader: DataLoader z `collate_fn` (obrazy i lista etykiet `(N_i, 5)`).
+        optimizer: optymalizator modelu.
+        args: argumenty treningu (używa `device`, `batch`, `S`, `num_classes`).
+
+    Returns:
+        Słownik `{klucz: średnia na obraz}` dla `loss`, `xy`, `wh`, `obj`, `noobj`, `cls`.
+    """
     model.train()
     sums = dict.fromkeys(LOSS_KEYS, 0.0)
     n = 0
@@ -142,9 +218,9 @@ def train_one_epoch(model, loader, optimizer, args):
 
         optimizer.zero_grad()
         X = X.to(args.device)
-        target = encode_batch(Y, S=args.S).to(args.device)
+        target = encode_batch(Y, S=args.S, num_classes=args.num_classes).to(args.device)
 
-        loss, parts = yolo_loss(model(X), target, return_parts=True)
+        loss, parts = loss_fn(model(X), target, return_parts=True)
         loss.backward()
         optimizer.step()
 
@@ -157,18 +233,29 @@ def train_one_epoch(model, loader, optimizer, args):
 
 
 @torch.no_grad()
-def validate(model, loader, args):
-    """Walidacja: średnie straty i mAP/mAR (jeden przebieg po zbiorze val)."""
+def validate(model, loss_fn, loader, args):
+    """Walidacja: średnie straty i mAP/mAR (jeden przebieg po zbiorze val).
+
+    Args:
+        model: `MiniYOLO` (przełączany na `eval()`).
+        loss_fn: jak w `train_one_epoch`.
+        loader: DataLoader zbioru val.
+        args: argumenty treningu (używa `device`, `S`, `imgsz`, `num_classes`).
+
+    Returns:
+        Para `(losses, scores)`: słownik średnich strat (klucze `LOSS_KEYS`) i
+        słownik `{"map50", "map", "mar100"}` (mAP uśredniony po klasach).
+    """
     model.eval()
     sums = dict.fromkeys(LOSS_KEYS, 0.0)
     n = 0
     metric = new_map_metric()
 
     for X, Y in loader:
-        target = encode_batch(Y, S=args.S).to(args.device)
+        target = encode_batch(Y, S=args.S, num_classes=args.num_classes).to(args.device)
         pred = model(X.to(args.device))
 
-        loss, parts = yolo_loss(pred, target, return_parts=True)
+        loss, parts = loss_fn(pred, target, return_parts=True)
         sums["loss"] += loss.item() * len(Y)
         for k, v in parts.items():
             sums[k] += v * len(Y)
@@ -180,29 +267,52 @@ def validate(model, loader, args):
     return losses, map_scores(metric)
 
 
-def main():
-    args = parse_args()
-    # siatka wynika z architektury (5 warstw ze stride 2 => 32x mniejsza mapa)
-    assert args.S == args.imgsz // 32, f"--S musi być równe imgsz // 32 = {args.imgsz // 32}"
+def main(model, loss_fn, optimizer, args=None):
+    """Trenuje `model` funkcją straty `loss_fn` i optymalizatorem `optimizer`.
+
+    Args:
+        model: `MiniYOLO` (zostanie przeniesiony na `args.device`); jego
+            `num_classes` musi się zgadzać z liczbą klas z `data.yaml`
+            (1 bez `--multiclass`, inaczej `len(names)`).
+        loss_fn: funkcja `(pred, target, return_parts=True) -> (loss, parts)`,
+            np. `v1_loss` albo `iou_loss` z `loss.py` (dla innego `type` użyj
+            `functools.partial(iou_loss, type="generalized")`).
+        optimizer: optymalizator zbudowany na `model.parameters()`.
+        args: argumenty z `parse_args()`; gdy `None`, są parsowane z linii poleceń.
+            Funkcja dopisuje do nich `names` i `num_classes` (z `data.yaml`).
+
+    Returns:
+        `pandas.DataFrame` z całym `results.csv` runu (jeden wiersz na epokę).
+    """
+    args = args or parse_args()
+    args.names = load_names(args.data, car_only=not args.multiclass)
+    args.num_classes = len(args.names)
+    assert model.num_classes == args.num_classes, (
+        f"model ma {model.num_classes} klas, a dane {args.num_classes}: {args.names}")
+    # siatka wynika z architektury (stride backbone'u: 32 albo 16)
+    stride = MODELS[args.model][1]
+    assert args.S == args.imgsz // stride, (
+        f"--S musi być równe imgsz // {stride} = {args.imgsz // stride} dla modelu {args.model}")
     print(f"Using {args.device} device")
 
     ds_train, ds_val = make_dataset(args, "train"), make_dataset(args, "val")
     generator = torch.Generator().manual_seed(0)
     loader_train = DataLoader(ds_train, args.batch, shuffle=True, generator=generator,
-                              collate_fn=collate_fn, drop_last=True)
-    loader_val = DataLoader(ds_val, args.batch, collate_fn=collate_fn)
-    print(f"train: {len(ds_train)} obrazów, val: {len(ds_val)} obrazów")
+                              collate_fn=collate_fn, drop_last=True, num_workers=args.workers,
+                              persistent_workers=args.workers > 0)
+    loader_val = DataLoader(ds_val, args.batch, collate_fn=collate_fn, num_workers=args.workers,
+                            persistent_workers=args.workers > 0)
+    print(f"train: {len(ds_train)} obrazów, val: {len(ds_val)} obrazów, klasy ({args.num_classes}): {args.names}")
 
-    model = MiniYOLO().to(args.device)
-    optimizer = AdamW(model.parameters(), lr=args.lr)
+    model = model.to(args.device)      # parametry zmieniane w miejscu, więc `optimizer` dalej je widzi
 
     path = make_run_dir(Path(args.results_dir), args.name)
     (path / "weights").mkdir()
     results_path = path / "results.csv"
     print(f"Wyniki zapisywane w: {path}")
     with open(path / "args.yaml", "w") as f:
-        yaml.safe_dump(vars(args), f, sort_keys=False)
-    plot_labels(dataset_labels(ds_train), path / "labels.png", S=args.S)
+        yaml.safe_dump({**vars(args), "loss_fn": getattr(loss_fn, "func", loss_fn).__name__}, f, sort_keys=False)
+    plot_labels(dataset_labels(ds_train, args), path / "labels.png", S=args.S, names=args.names)
     save_batches(model, ds_train, path, "train", args)
 
     cols = (["epoch", "time"]
@@ -215,8 +325,8 @@ def main():
     try:
         for epoch in range(1, args.epochs + 1):
             t0 = time.perf_counter()
-            train = train_one_epoch(model, loader_train, optimizer, args)
-            val, scores = validate(model, loader_val, args)
+            train = train_one_epoch(model, loss_fn, loader_train, optimizer, args)
+            val, scores = validate(model, loss_fn, loader_val, args)
             t = time.perf_counter() - t0
 
             row = {"epoch": epoch, "time": round(t, 3)}
@@ -255,4 +365,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    args = parse_args()
+    names = load_names(args.data, car_only=not args.multiclass)
+    model = MODELS[args.model][0](num_classes=len(names), dropout=args.dropout, head_decoupled=args.head_decoupled)
+    optimizer = AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    loss_fn = v1_loss if args.loss == "v1" else functools.partial(iou_loss, type=args.loss)
+    main(model, loss_fn, optimizer, args)

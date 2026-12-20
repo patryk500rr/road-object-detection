@@ -98,7 +98,8 @@ def nms(boxes, scores, iou_thr):
     odrzuca wszystkie pozostałe boxy, których IoU z nim przekracza `iou_thr`,
     po czym powtarza to dla następnego najlepszego spośród nieodrzuconych,
     aż żaden nie zostanie. Działa na wszystkich boxach naraz, bez rozróżniania
-    klas (dla wielu klas wołaj osobno dla każdej).
+    klas (dla wielu klas użyj `predict.nms_per_class`, które woła ją osobno dla
+    każdej klasy).
 
     Args:
         boxes: tensor `(N, 4)` w formacie `xyxy`.
